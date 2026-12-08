@@ -18,6 +18,69 @@ from .joint_space import (JointSpace, edit_rest, set_mesh_frame,
                           settle_bones, skinned_mesh_of)
 from .ops_morph import MORPH_VERTEX_GROUP_PREFIX
 
+#: Below this, what an extended row leaves for the mesh's share is rounding.
+SHARE_TOLERANCE = 1e-6
+
+
+def skin_weights(lod, bone_of_group, share):
+    """``(weights, vertex count)`` from one LOD's skin block.
+
+    The block has no vertex indices: each bone group owns a contiguous run of
+    the vertex buffer, unweighted vertices first, then vertices blended against
+    the bone's parent, and finally a run bound to the mesh root. What a vertex
+    keeps of the mesh frame goes in the *share* group. The result is
+    ``{(vertex index, group name): weight}``.
+
+    A vertex with an extended row takes its owner's weight from the retail
+    block and every other influence from that row, which is what was painted:
+    the retail block's blend towards the partner is only the game's stand-in
+    for a row it cannot read, so taking both would give the partner too much.
+    Whatever the row leaves over is the mesh frame's share, since the row holds
+    joints alone and the share is not one.
+    """
+    weights = {}
+    rows = lod.extra_influences
+
+    def add(vertex, name, amount):
+        if not name or amount <= 0.0:
+            return
+        key = (vertex, name)
+        weights[key] = weights.get(key, 0.0) + amount
+
+    cursor = 0
+    for group_index, group in enumerate(lod.groups, start=1):
+        bone_name = bone_of_group(group_index)
+        parent_name = (bone_of_group(group.parent_group)
+                       if group.parent_group else share)
+
+        for _ in range(group.unweighted_count):
+            add(cursor, bone_name, 1.0)
+            cursor += 1
+        for weight in group.weights:
+            row = rows[cursor] if cursor < len(rows) else ()
+            add(cursor, bone_name, weight)
+            if row:
+                # Painted whole in the row, so the retail blend is not added.
+                left = 1.0 - weight - sum(amount for _, amount in row)
+                if left > SHARE_TOLERANCE:
+                    add(cursor, share, left)
+            else:
+                add(cursor, parent_name, 1.0 - weight)
+            cursor += 1
+
+    for _ in range(lod.root_unweighted):
+        add(cursor, share, 1.0)
+        cursor += 1
+
+    # The influences the retail block cannot hold, from the addon's tail block.
+    # They are keyed by the same vertex order the runs above used, so they land
+    # on the vertices they were painted on.
+    for vertex, influences in enumerate(rows):
+        for group_number, weight in influences:
+            add(vertex, bone_of_group(group_number), weight)
+
+    return weights, cursor
+
 
 class RiggingMixin:
     """Part of :class:`~.importer.Importer`."""
@@ -326,22 +389,7 @@ class RiggingMixin:
 
     def _apply_skin_lod(self, obj, lod, armature, share, table, frame_id,
                         is_primary):
-        """Rebuild vertex groups from the skin block.
-
-        The block has no vertex indices: each bone group owns a contiguous run
-        of the vertex buffer, unweighted vertices first, then vertices blended
-        against the bone's parent, and finally a run bound to the mesh root.
-        What a vertex keeps of the mesh frame goes in the *share* group.
-        """
-        weights = {}    # (vertex index, bone name) -> weight
-        cursor = 0
-
-        def add(vertex, bone_name, amount):
-            if not bone_name or amount <= 0.0:
-                return
-            key = (vertex, bone_name)
-            weights[key] = weights.get(key, 0.0) + amount
-
+        """Rebuild vertex groups from the skin block (see :func:`skin_weights`)."""
         def joint_name(number):
             joint_frame = table.get(number)
             return (self.bone_name_by_frame.get(joint_frame)
@@ -356,28 +404,13 @@ class RiggingMixin:
             if name and obj.vertex_groups.get(name) is None:
                 obj.vertex_groups.new(name=name)
 
-        for group_index, group in enumerate(lod.groups, start=1):
-            bone_name = joint_name(group_index)
-            parent_name = (joint_name(group.parent_group)
-                           if group.parent_group else share)
-
-            for _ in range(group.unweighted_count):
-                add(cursor, bone_name, 1.0)
-                cursor += 1
-            for weight in group.weights:
-                add(cursor, bone_name, weight)
-                add(cursor, parent_name, 1.0 - weight)
-                cursor += 1
-
-        for _ in range(lod.root_unweighted):
-            add(cursor, share, 1.0)
-            cursor += 1
+        weights, covered = skin_weights(lod, joint_name, share)
 
         copies = self.vertex_copies.get(obj.data, {})
         vertex_count = len(obj.data.vertices)
-        if cursor != vertex_count - len(copies):
+        if covered != vertex_count - len(copies):
             self.report.warn(
-                f"'{obj.name}': skin data covers {cursor} vertices but the mesh "
+                f"'{obj.name}': skin data covers {covered} vertices but the mesh "
                 f"has {vertex_count - len(copies)}; weights may be misaligned.")
 
         # A copy made for a face naming its vertex twice is that vertex, so it

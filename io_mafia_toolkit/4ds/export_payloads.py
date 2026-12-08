@@ -18,8 +18,8 @@ from .codec.types import (Billboard, Dummy, Frame, Geometry, Glow, Joint, LOD,
                           MorphRegion, Occluder, Portal, Projector, Sector,
                           Target)
 from . import influence
-from .mesh import (_f32, build_lod, target_shading, bounds_center, bounds_radius,
-                   joint_parents, portal_plane)
+from .mesh import (_f32, blend_partners, build_lod, target_shading,
+                   bounds_center, bounds_radius, joint_parents, portal_plane)
 from .ops_lensflare import glow_entries
 from .export_util import (_DUPLICATE_SUFFIX_RE, _IDENTITY_TRANSFORM, _LOD_RE,
                           _MATERIALLESS_FRAME_TYPES, _PORTAL_RE, _RESERVED_RE,
@@ -84,7 +84,7 @@ class PayloadsMixin:
     """Part of :class:`~.exporter.Exporter`."""
 
     # ── geometry ──────────────────────────────────────────────────────────────
-    def _build_geometry(self, obj, chain, armature):
+    def _build_geometry(self, obj, chain, armature, extended=False):
         geometry = Geometry()
         mappings = []
         skin_lods = []
@@ -99,6 +99,9 @@ class PayloadsMixin:
             bone_worlds = {bone.name: space.model_frame(bone.name)
                            for bone in space.joints()}
             if joint_map is not None:
+                # The skeleton's own parents: what the box weights blend
+                # against, and what each group blends with unless the painting
+                # works out otherwise (a LOD at a time, below).
                 parents = joint_parents(armature, joint_map)
 
         # A skinned mesh is written at rest, and at rest the armature moves
@@ -147,8 +150,11 @@ class PayloadsMixin:
                     joint_map=joint_map,
                     skin_mesh_matrix=skin_matrix,
                     bone_world_matrices=bone_worlds,
-                    parents=parents,
+                    partners=(blend_partners(lod_obj, mesh, joint_map, parents,
+                                             box_weights)
+                              if parents is not None else None),
                     weight_override=box_weights,
+                    extended=extended,
                 )
 
             if len(lod.vertices) > C.MAX_VERTICES_PER_LOD:

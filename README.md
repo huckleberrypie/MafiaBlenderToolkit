@@ -37,6 +37,9 @@
 - **Checks that say what to do** — nothing exports silently broken; each refusal carries a suggested fix
 - **A command line** — hand a model to Blender from a script or another program
 
+### Extended Features
+- **Extended skinning support** — Experimental feature used alongside [4DSExtender](https://github.com/huckleberrypie/4DSExtender), which allows high poly character mods to be skinned properly with up to four weights per vertex instead of the two weights per vertex+strict parent-child joint requirement for said weights. Modders making high poly character models for the game in Blender should tick the "Extended Skin Weights (addon)" option in 4DS Object Properties for the enhancements to work
+
 <br clear="all">
 
 <div align="center">
@@ -44,6 +47,10 @@
 <img src="guide-images/10-joint-boxes.png" alt="A character in Pose Mode with its influence boxes in green and the handles on the joint being posed">
 
 *A character's influence boxes, with the handles on the joint being posed — six to resize, three to slide, three to turn.*
+
+<img src="guide-images/16-4ds-ext-comparison.png" alt="Comparison screenshot with a Snow White mod">
+
+*Comparison between a high poly character rigged with just two weights per vertex and one with 4DSExtender.*
 
 </div>
 
@@ -144,15 +151,16 @@ installed.
   ships, rather than inheriting assumptions from older tools.
 
 Found a bug or a missing feature?
-**[Open an issue](https://github.com/Richard01CZ/MafiaBlenderToolkit/issues)** — reports
+**[Open an issue](https://github.com/huckleberrypie/MafiaBlenderToolkit/issues)** — reports
 with a `.blend` or a `.4ds` sample are the fastest to fix.
 
 ## 🙏 Credits
 
-**Richard01_CZ**
+**Richard01_CZ**, modded by **huckleberrypie**.
 
-Special thanks to *Asa, Oravin, kirill_mapper, FlashX, sadness_smile, huckleberrypie,
-jc, h0ns4* and *Sevenisko* for research, testing and flag documentation.
+Special thanks to *Asa, Oravin, kirill_mapper, FlashX, sadness_smile,
+jc, h0ns4* and *Sevenisko* for research, testing and flag documentation,
+as well as to Richard01_CZ for making this mod in the first place.
 
 ## 📄 License
 

@@ -1,10 +1,12 @@
 """Pre-export validation of skinning weights.
 
 The engine's skin format is far more restrictive than Blender's. Each vertex
-belongs to exactly one bone, optionally blended with that bone's *direct parent*
-by a single weight. There is no room for a third influence and no way to express
-a blend between two unrelated bones, so a mesh that breaks those rules cannot be
-represented at all — the export would silently pick one bone and drop the rest.
+belongs to exactly one bone, blended with one other by a single weight, and that
+other bone is named once for the whole bone group - normally the bone's parent,
+because that is what a group's vertices are painted with, but it can be any bone
+the group is mostly painted with (see :func:`~.mesh.blend_partners`). There is no
+room for a third influence, so a mesh that breaks those rules cannot be
+represented at all — the export would pick one bone and drop the rest.
 
 Violations are reported as errors by default. The two addon preferences turn the
 common ones into automatic corrections instead, which is what you want when
@@ -20,6 +22,7 @@ from mathutils import Quaternion, Vector
 from ..common import constants as C
 from . import influence
 from .codec.material import has_diffuse_texture
+from .mesh import blend_partners
 from .joint_space import (JointSpace, find_armature, mesh_frame_channels,
                           object_channels, own_channels_at_rest, share_group)
 
@@ -44,10 +47,12 @@ CHARACTER_JOINTS = ("back1", "l_thigh", "r_thigh")
 #: puts all three right, in the one order that works.
 FIX_WEIGHTS_FIX = (
     "Press Fix Weights in the 4DS Model tab, which puts all three weight "
-    "rules right at once - it cuts a vertex to its two strongest influences, "
-    "resolves a pair that is not a joint and its own parent to the stronger "
-    "of the two, and makes the weights total one by giving the mesh frame's "
-    "share whatever the joints leave. Blender's own Normalize All cannot do "
+    "rules right at once - it cuts a vertex to its two strongest influences "
+    "(a mesh marked Extended Skin Weights keeps the others, trimming only "
+    "the pair the game's block holds), resolves a pair of joints that do not "
+    "blend with each other to the stronger of the two, and makes the weights "
+    "total one by giving the mesh frame's share whatever the joints leave. "
+    "Blender's own Normalize All cannot do "
     "the last of those: the share is not a joint, so it does not count it.")
 
 
@@ -59,8 +64,8 @@ class _WeightSetting:
     """
 
     __slots__ = ("armature", "share", "share_name", "share_index", "inverted",
-                 "mesh_frame", "parent_of", "bone_names", "group_name",
-                 "group_index")
+                 "mesh_frame", "parent_of", "partners", "bone_names",
+                 "group_name", "group_index")
 
     def __init__(self, obj, armature):
         self.armature = armature
@@ -81,6 +86,11 @@ class _WeightSetting:
                                    else self.share_name)
                           for b in armature.data.bones}
         self.bone_names = set(self.parent_of)
+        # Which joint each bone group blends with, the way the export works it
+        # out, so what is checked and repaired here is what the file will hold.
+        self.partners = blend_partners(obj, obj.data,
+                                       {name: 1 for name in self.bone_names},
+                                       self.parent_of)
         self.group_name = {vg.index: vg.name for vg in obj.vertex_groups}
         # A share read the other way round - Invert off - cannot be set by
         # weight directly, so the repairs leave it alone.
@@ -104,13 +114,21 @@ class _WeightSetting:
         return found
 
 
-def validate_skin_weights(obj, report, on_error):
+def validate_skin_weights(obj, report, on_error, allow_extended=False):
     """Check the bone weights on a skinned mesh, and only check them.
 
     ``on_error(message, fix)`` is called for each violation; the caller
     decides whether that blocks the export. Nothing here changes the mesh:
     putting the weights right is :func:`repair_skin_weights`' job, run from
     the panel, in the scene, where it can be seen and undone.
+
+    *allow_extended* is for a mesh exported with the addon's extended skin
+    block: influences beyond the retail block's two are carried there, so the
+    count and the pair rule become notes rather than errors. The retail block
+    still holds what the game can read - the vertex's two influences where
+    they blend, otherwise its strongest - and that is what the game plays. The
+    total is still checked on those vertices: the extended block carries every
+    influence the vertex has, so they still have to add up to one.
     """
     armature = find_armature(obj)
     if armature is None:
@@ -118,7 +136,6 @@ def validate_skin_weights(obj, report, on_error):
 
     setting = _WeightSetting(obj, armature)
     mesh_frame = setting.mesh_frame
-    parent_of = setting.parent_of
 
     for vertex_index, vertex in enumerate(obj.data.vertices):
         influences = setting.influences_of(vertex)
@@ -128,23 +145,41 @@ def validate_skin_weights(obj, report, on_error):
         # ── at most two influences ────────────────────────────────────────────
         if len(influences) > MAX_INFLUENCES:
             listing = ", ".join(f"'{n}' ({w:.4f})" for n, w in influences)
-            on_error(
-                f"'{obj.name}', vertex {vertex_index}: {len(influences)} joint "
-                f"influences, but the format allows {MAX_INFLUENCES}: {listing}.",
-                FIX_WEIGHTS_FIX)
-            continue
+            message = (f"'{obj.name}', vertex {vertex_index}: "
+                       f"{len(influences)} joint influences, but the format "
+                       f"allows {MAX_INFLUENCES}: {listing}.")
+            if allow_extended:
+                report.warn(
+                    message + " The extra ones go in the addon's extended skin "
+                    "block; the game plays the two strongest.")
+            else:
+                on_error(message, FIX_WEIGHTS_FIX)
+                continue
+            # An extended vertex is carried whole in the block, so its total
+            # still decides how it moves; checked below like any other.
 
-        # ── a pair must be parent and child ───────────────────────────────────
+        # ── a pair must be the two the block can blend ────────────────────────
         if len(influences) == MAX_INFLUENCES:
             (name_a, _weight_a), (name_b, _weight_b) = influences
-            related = (parent_of.get(name_a) == name_b
-                       or parent_of.get(name_b) == name_a)
+            partners = setting.partners
+            related = (partners.get(name_a) == name_b
+                       or partners.get(name_b) == name_a)
             if not related:
-                on_error(
+                message = (
                     f"'{obj.name}', vertex {vertex_index}: weighted to "
-                    f"'{name_a}' and '{name_b}', which are not a direct "
-                    f"parent-child pair.",
-                    FIX_WEIGHTS_FIX)
+                    f"'{name_a}' and '{name_b}', which are not a pair the game "
+                    f"can blend: each bone group blends with one joint, and "
+                    f"'{name_a}' blends with "
+                    f"'{partners.get(name_a) or 'the mesh frame'}', "
+                    f"'{name_b}' with "
+                    f"'{partners.get(name_b) or 'the mesh frame'}'.")
+                if allow_extended:
+                    report.warn(
+                        message + " The retail block keeps one of them and the "
+                        "extended skin block carries the other, so both are "
+                        "written and both come back.")
+                else:
+                    on_error(message, FIX_WEIGHTS_FIX)
                 continue
 
         # ── weights must total 1.0 ────────────────────────────────────────────
@@ -196,10 +231,19 @@ def repair_skin_weights(obj, armature):
     come to more than one are they brought down, because then there is nothing
     for the share to be.
 
+    A mesh marked for the addon's extended skin block is different in one
+    place: every influence the retail block cannot hold is carried whole in
+    that block, so cutting a vertex down to two, or dropping one of a pair
+    that is no blend pair, would change what the mesh is weighted to. Those
+    are left exactly as painted, and only the pair the retail block holds -
+    the owner and the joint it blends with - is trimmed, to whatever the
+    rest leave it.
+
     ``(counts, what stopped it)`` - counts being how many vertices each step
     had to change.
     """
     counts = {"influences": 0, "pairs": 0, "totals": 0}
+    extended = bool(getattr(obj, "ls3d_extended_skin", False))
     setting = _WeightSetting(obj, armature)
     if setting.share is not None and not setting.inverted:
         return counts, (
@@ -215,15 +259,30 @@ def repair_skin_weights(obj, armature):
             continue        # nothing on it: the game binds it to the mesh frame
 
         if len(influences) > MAX_INFLUENCES:
+            if extended:
+                # Carried in the tail block whole, so nothing here may drop or
+                # rescale them: the retail pair is trimmed instead, and the
+                # vertex is settled by that alone.
+                why_not = _settle_retail_pair(obj, vertex_index, influences,
+                                              setting, counts)
+                if why_not:
+                    return counts, why_not
+                continue
             influences = _keep_strongest(obj, vertex_index, influences,
                                          setting.group_index, MAX_INFLUENCES)
             counts["influences"] += 1
 
         if len(influences) == MAX_INFLUENCES:
             (name_a, weight_a), (name_b, weight_b) = influences
-            related = (setting.parent_of.get(name_a) == name_b
-                       or setting.parent_of.get(name_b) == name_a)
+            partners = setting.partners
+            related = (partners.get(name_a) == name_b
+                       or partners.get(name_b) == name_a)
             if not related:
+                if extended:
+                    # The retail block keeps one of them and the extended
+                    # block carries the other whole, so dropping one here
+                    # would change what the mesh is weighted to.
+                    continue
                 keep = name_a if weight_a >= weight_b else name_b
                 influences = _keep_only(obj, vertex_index, influences,
                                         setting.group_index, keep)
@@ -266,6 +325,79 @@ def repair_skin_weights(obj, armature):
 
     obj.data.update()
     return counts, ""
+
+
+def _retail_pair(setting, influences):
+    """``(owner, partner)``: the two influences the retail block can hold.
+
+    Chosen the way the exporter chooses them, so that what is trimmed here is
+    what the file will hold: of the joints the vertex is painted to, the one
+    whose blend partner it is painted to as well owns it, and where that names
+    none or several, the one carrying the most weight - the retail block's own
+    weight belongs to the vertex's strongest influence, or the game follows a
+    joint the vertex hardly uses. *partner* is ``None`` where the owner's blend
+    partner carries no weight on the vertex.
+    """
+    weights = dict(influences)
+    names = [name for name, _ in influences]
+    joints = [name for name in names if name != setting.share_name]
+    owners = [name for name in joints if setting.partners.get(name) in names]
+    if len(owners) == 1:
+        owner = owners[0]
+    else:
+        owner = max(owners or joints,
+                    key=lambda name: weights.get(name, 0.0))
+    partner = setting.partners.get(owner)
+    return owner, (partner if partner in names else None)
+
+
+def _settle_retail_pair(obj, vertex_index, influences, setting, counts):
+    """Trim an extended vertex's retail pair to what its other influences leave.
+
+    The influences the tail block carries are kept as painted, to the weight:
+    they are written into the file whole, so scaling or dropping one here would
+    change what the mesh is weighted to. The pair the retail block holds is
+    resized to the weight the rest leave it, in the ratio the two were painted
+    in, which is what makes the vertex total one without touching them.
+
+    Returns a message when there is no weight left to give the pair - the
+    others already come to one or more - which cannot be put right without
+    changing them, and so is not something this may do.
+    """
+    weights = dict(influences)
+    owner, partner = _retail_pair(setting, influences)
+    extras = [(name, weight) for name, weight in influences
+              if name != owner and name != partner]
+    left = 1.0 - sum(weight for _, weight in extras)
+    if left < -TOTAL_TOLERANCE:
+        listing = ", ".join(f"'{name}' ({weight:.4f})"
+                            for name, weight in extras)
+        return (f"'{obj.name}', vertex {vertex_index}: the influences beyond "
+                f"the retail pair total {1.0 - left:.6f}: {listing}. Fix "
+                f"Weights keeps them as they are, which leaves nothing for "
+                f"'{owner}'. Lower them, or turn Extended Skin Weights off to "
+                f"have the vertex cut to its two strongest.")
+    left = max(left, 0.0)
+    pair = weights.get(owner, 0.0) + (weights.get(partner, 0.0)
+                                      if partner is not None else 0.0)
+    if pair <= EPSILON:
+        settled = {owner: left}
+    else:
+        settled = {owner: left * weights.get(owner, 0.0) / pair}
+        if partner is not None:
+            settled[partner] = left - settled[owner]
+
+    changed = False
+    for name, weight in settled.items():
+        if abs(weights.get(name, 0.0) - weight) <= TOTAL_TOLERANCE:
+            continue
+        index = setting.group_index.get(name)
+        if index is not None:
+            obj.vertex_groups[index].add([vertex_index], weight, "REPLACE")
+            changed = True
+    if changed:
+        counts["totals"] += 1
+    return ""
 
 
 def _keep_strongest(obj, vertex_index, influences, group_index, keep_count):

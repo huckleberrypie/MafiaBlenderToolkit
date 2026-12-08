@@ -801,6 +801,17 @@ def _register_frame_properties():
         "render_flags2", C.LF_NO_FOG, "No Fog",
         "Excludes the object from the sector's fog")
 
+    # Addon extension, not a retail field. The influences a vertex carries
+    # beyond the two the skin block holds are written after the animated-object
+    # count, where the game stops reading, and this flag bit - which the engine
+    # never tests - marks the file as carrying them.
+    obj.ls3d_extended_skin = BoolProperty(
+        name="Extended Skin Weights",
+        default=False,
+        description=("Keep influences beyond the two the retail skin block "
+                     "can hold, in an addon-only block after the model data. "
+                     "The game still loads the two-influence skin"))
+
     for mask, attr, label, desc in C.RESERVED_CULL_FLAGS:
         setattr(obj, attr, flag_bool("cull_flags", mask, label, desc))
     for mask, attr, label, desc in C.RESERVED_RENDER_FLAGS:

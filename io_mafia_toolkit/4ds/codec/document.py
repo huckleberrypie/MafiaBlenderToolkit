@@ -47,6 +47,7 @@ from ...common.constants import (
     VISUAL_BILLBOARD,
     VISUAL_LENSFLARE, VISUAL_MIRROR, VISUAL_PROJECTOR, VISUAL_TYPE_NAMES,
 )
+from . import extended as extended_skin
 from . import scene as scene_blocks
 from . import visual as visual_blocks
 from .material import read_material, write_material
@@ -212,6 +213,13 @@ def read_document(data, name="<stream>"):
         doc.animated_object_count = reader.u8()
     if reader.remaining:
         doc.trailing = bytes(reader.buf[reader.pos:])
+        # The addon's extended skin block sits in the same tail, which the game
+        # never reads. Taking it out of `trailing` keeps a re-write from
+        # duplicating it and keeps a byte-exact round trip for every file that
+        # does not have one.
+        doc.trailing, entries = extended_skin.split_tail(doc.trailing)
+        if entries:
+            extended_skin.attach(doc.frames, entries)
 
     return doc
 
@@ -318,6 +326,8 @@ def write_document(doc, on_truncate=None):
     writer.u8(doc.animated_object_count)
     if doc.trailing:
         writer.raw(doc.trailing)
+    # After everything the game reads; see codec.extended for the layout.
+    extended_skin.write_tail(writer, doc.frames)
     return writer
 
 

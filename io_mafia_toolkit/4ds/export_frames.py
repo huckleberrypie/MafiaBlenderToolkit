@@ -674,6 +674,9 @@ class FramesMixin:
             return
 
         chain = self.lods.get(obj, [obj])
+        # A mesh with this on keeps the influences the retail two-bone block
+        # drops in the addon's tail block instead of refusing to export.
+        extended = bool(getattr(obj, "ls3d_extended_skin", False))
 
         if visual_type in C.SKINNED_VISUAL_TYPES:
             validate_skinned_mesh(
@@ -686,7 +689,8 @@ class FramesMixin:
             # The weight rules are checked and nothing more: putting them
             # right is Fix Weights' job, in the scene, where it can be seen.
             for lod_obj in chain:
-                validate_skin_weights(lod_obj, self.report, self.fail)
+                validate_skin_weights(lod_obj, self.report, self.fail,
+                                      allow_extended=extended)
 
         # Objects sharing a mesh datablock are the same geometry, and the format
         # can say so with an instance reference instead of a second copy. The
@@ -712,11 +716,18 @@ class FramesMixin:
                 self.instance_sources[key] = self.frame_ids[obj]
 
         armature = self._armature_of(obj) if visual_type in C.SKINNED_VISUAL_TYPES else None
-        geometry, mappings, skin_lods = self._build_geometry(obj, chain, armature)
+        geometry, mappings, skin_lods = self._build_geometry(obj, chain, armature,
+                                                             extended)
         frame.geometry = geometry
 
         if visual_type in C.SKINNED_VISUAL_TYPES:
             frame.skin = Skin(lods=skin_lods)
+            # The marker says a tail block follows. Cleared first, so a flag
+            # left set on the object from an earlier import does not claim a
+            # block that this export did not write.
+            frame.render_flags &= ~C.RF1_EXTENDED_SKIN
+            if any(lod.extra_influences for lod in frame.skin.lods):
+                frame.render_flags |= C.RF1_EXTENDED_SKIN
         if visual_type in C.MORPH_VISUAL_TYPES:
             validate_morph_groups(
                 obj, chain, C.VISUAL_TYPE_NAMES.get(visual_type, "Morph"),

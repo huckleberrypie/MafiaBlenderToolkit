@@ -11120,6 +11120,14 @@ def run_regressions(models_dir, out_dir):
     fix_body.vertex_groups["back1"].add([1], 0.0, "REPLACE")
     fix_body.vertex_groups["l_hand"].add([1], 0.6, "REPLACE")
     fix_body.vertex_groups["r_hand"].add([1], 0.4, "REPLACE")
+    # A bone group blends with one joint, and the export picks that joint from
+    # what the mesh is painted to, so a pair of hands is only unblendable while
+    # each hand's group is blending somewhere else. Two more vertices put them
+    # both on back3, leaving vertex 1 the pair the format cannot hold.
+    fix_body.vertex_groups["l_hand"].add([3], 0.1, "REPLACE")
+    fix_body.vertex_groups["back3"].add([3], 0.9, "REPLACE")
+    fix_body.vertex_groups["r_hand"].add([4], 0.1, "REPLACE")
+    fix_body.vertex_groups["back3"].add([4], 0.9, "REPLACE")
     fix_share.add([2], 0.3, "REPLACE")
     bpy.context.view_layer.update()
 
@@ -11152,7 +11160,7 @@ def run_regressions(models_dir, out_dir):
     }
     tripped = {
         "three joints": "joint influences, but the format allows" in said,
-        "an unrelated pair": "not a direct parent-child pair" in said,
+        "an unrelated pair": "not a pair the game can blend" in said,
         "a total that is not one": "not 1.0" in said,
     }
 

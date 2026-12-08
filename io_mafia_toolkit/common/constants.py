@@ -647,6 +647,15 @@ CF_POS_LOCKED  = 1 << 7   # the frame cannot be moved once the level runs
 # Bits 0, 1 and 3 do nothing; bit 2 belongs to the particle system, which a
 # model frame never reaches; bit 6 says the vertices are already in world space,
 # which is only ever true for geometry the game placed itself at runtime.
+#
+# The addon borrows bit 0 - which the engine never tests and which a frame's
+# flags keep through the engine's own duplicate mask (0x2FFD0) - as a marker for
+# its extended skin block, appended after the animated-object count, where the
+# retail loader stops reading. A file that carries it still holds a complete
+# two-influence skin block, so the game loads and draws it exactly as before;
+# only a tool that knows the marker reads the extra influences.
+RF1_EXTENDED_SKIN = 1 << 0  # extended skin influences follow the file's frames
+
 RF_MANAGED_LOD = 1 << 4   # LOD follows texture residency instead of distance
 RF_NO_MIRROR   = 1 << 5   # left out of mirror reflections
 RF_WORLD_SPACE = 1 << 6   # vertices are already in world space
@@ -714,7 +723,10 @@ RESERVED_CULL_FLAGS = (
 )
 
 RESERVED_RENDER_FLAGS = (
-    (1 << 0, "rf1_res_undefined1", "Undefined 1", "Not read by the engine"),
+    (1 << 0, "rf1_res_undefined1", "Extended Skin Marker",
+     "Not read by the engine. The addon uses it to mark a model whose "
+     "extended skin block follows the frame data - see Extended Skin "
+     "Weights"),
     (1 << 1, "rf1_res_undefined2", "Undefined 2", "Not read by the engine"),
     (1 << 2, "rf1_res_particle_color", "Color Cache Dirty",
      "Particle system only. Rebuilds cached vertex colors"),

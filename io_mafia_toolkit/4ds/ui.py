@@ -384,6 +384,11 @@ class The4DSObjectPanel(bpy.types.Panel):
         _raw_field(box, obj, "render_flags_str", "Raw Flags")
         _flag_grid(box, obj, ("rf1_flat_light", "rf1_no_mirror",
                               "rf1_managed_lod"))
+        # Only a skinned visual has a skin block to extend; the flag would be
+        # a marker round nothing on any other type.
+        if _int_prop(obj, "visual_type", -1) in C.SKINNED_VISUAL_TYPES:
+            box.prop(obj, "ls3d_extended_skin",
+                     text="Extended Skin Weights (addon)")
         _reserved_grid(box, obj, C.RESERVED_RENDER_FLAGS, "render_flags")
 
     def _draw_logic(self, layout, obj):

@@ -130,6 +130,10 @@ class FramesMixin:
             if frame.skin is not None:
                 self.skin_jobs.append((self.lod_objects.get(frame_id, [obj]),
                                        frame.skin, frame_id))
+                # Only a file the addon wrote has more than two influences on
+                # a vertex; re-export it the same way rather than refusing.
+                obj.ls3d_extended_skin = any(
+                    lod.extra_influences for lod in frame.skin.lods)
             if frame.morph is not None and frame.morph.target_count:
                 self.morph_jobs.append((self.lod_objects.get(frame_id, [obj]),
                                         frame.morph, frame_id))

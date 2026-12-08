@@ -29,6 +29,12 @@ from .codec.types import BoneGroup, FaceGroup, LOD, SkinLOD, Vertex
 NORMAL_TOLERANCE = 1e-3
 #: Matching tolerance for UVs, well under a texel on any realistic texture.
 UV_TOLERANCE = 1e-6
+#: Below this difference the retail block reproduces a vertex's pair exactly,
+#: so nothing has to go in the extended block. A vertex weighted to two joints
+#: that are not a blend pair - both thighs of a skirt, or a thigh and a shin -
+#: is not reproduced: the retail block would give the weight it cannot hold to
+#: the wrong partner and lose the second joint entirely.
+RETAIL_TOLERANCE = 1e-6
 
 # One case still splits legitimately. Some models make a surface double-sided by
 # storing a second copy of each triangle wound the other way, sharing the same
@@ -135,18 +141,20 @@ def repeated_vertices(mesh):
 
 
 def build_lod(obj, mesh, distance, material_index_of, joint_map=None,
-              skin_mesh_matrix=None, bone_world_matrices=None, parents=None,
-              weight_override=None):
+              skin_mesh_matrix=None, bone_world_matrices=None, partners=None,
+              weight_override=None, extended=False):
     """Build one LOD from *mesh*.
 
     ``material_index_of(slot)`` maps a Blender material slot to a 1-based file
     material id.
 
     Returns ``(lod, mapping, skin_lod)``. ``skin_lod`` is ``None`` unless
-    *joint_map* (bone name -> 1-based group index) is supplied. *parents* names
+    *joint_map* (bone name -> 1-based group index) is supplied. *partners* names
     the joint each joint's blended vertices blend with (``None`` for the mesh
-    frame). *weight_override* gives some vertices their weights outright,
+    frame), which :func:`blend_partners` works out from the painting.
+    *weight_override* gives some vertices their weights outright,
     ``{vertex: {joint: weight}}``, in place of their vertex groups.
+    *extended* keeps influences beyond the retail block's two in the skin LOD.
     """
     mesh.calc_loop_triangles()
     uv_layer = mesh.uv_layers.active
@@ -199,7 +207,7 @@ def build_lod(obj, mesh, distance, material_index_of, joint_map=None,
     if joint_map is not None:
         order, skin_lod = _sort_for_skinning(
             obj, mesh, buffer, joint_map, skin_mesh_matrix, bone_world_matrices,
-            parents or {}, weight_override)
+            partners or {}, weight_override, extended)
         buffer = _reorder(buffer, order, twins)
         remap = {old: new for new, old in enumerate(order)}
         triangles = [(slot, tuple(remap[i] for i in tri)) for slot, tri in triangles]
@@ -227,59 +235,140 @@ def _reorder(buffer, order, twins):
     return result
 
 
-def _classify_vertex(obj, mesh, vertex_index, joint_map, parents, override=None):
-    """Return ``(group_index, weight)`` for a vertex, or ``None`` if unbound.
-
-    The format binds a vertex to one joint, blended against the joint that
-    joint's vertices blend with. So of two joints the vertex carries weight
-    for, the one the other is the blend partner of owns it. ``weight`` is the
-    owner's weight as it is set; only a weight of exactly 1 means no blend.
-    """
-    bones = {}
+def _painted(obj, mesh, vertex_index, joint_map, override=None):
+    """``{joint: weight}`` painted on a vertex, as the skin will write it."""
     if override is not None and vertex_index in override:
-        bones = {name: weight for name, weight in override[vertex_index].items()
-                 if name in joint_map and weight > 0.0}
-    for entry in (() if override is not None and vertex_index in override
-                  else mesh.vertices[vertex_index].groups):
+        return {name: weight for name, weight in override[vertex_index].items()
+                if name in joint_map and weight > 0.0}
+    bones = {}
+    for entry in mesh.vertices[vertex_index].groups:
         if entry.group >= len(obj.vertex_groups):
             continue
         name = obj.vertex_groups[entry.group].name
         if name in joint_map and entry.weight > 0.0:
             bones[name] = entry.weight
+    return bones
+
+
+def blend_partners(obj, mesh, joint_map, parents, override=None):
+    """The joint each group's blended vertices blend with, from the painting.
+
+    The block names one partner for a whole group, so of the joints a vertex is
+    painted to only one pair can reach the game. Every two-joint vertex votes
+    for both directions, by the weight it gives the other joint, and a group
+    takes the partner with the most behind it. That is the skeleton's parent
+    for everything weighted parent and child - which is how the game's own
+    meshes are weighted, so they export as they always have - and for a joint
+    painted mostly with one it is not the child of, such as a skirt held by
+    both thighs, it is that joint instead, keeping the pair in the block.
+
+    A pair that is already one joint and its own child votes one way only, for
+    the child: a parent's group blends with its own parent, never down to a
+    child, so a mesh weighted parent and child keeps the owner and the blend
+    the skeleton gives it, and re-exports byte for byte as it always has.
+
+    A vertex painted to three joints or more votes for nothing: which two the
+    retail block holds is decided for it afterwards, and the rest of what it
+    carries is the extended block's to keep.
+    """
+    votes = {}      # (joint, joint) -> painted weight behind the pair
+    for vertex_index in range(len(mesh.vertices)):
+        bones = _painted(obj, mesh, vertex_index, joint_map, override)
+        if len(bones) != 2:
+            continue
+        (first, first_weight), (second, second_weight) = bones.items()
+        if parents.get(second) != first:
+            votes[(first, second)] = (votes.get((first, second), 0.0)
+                                      + second_weight)
+        if parents.get(first) != second:
+            votes[(second, first)] = (votes.get((second, first), 0.0)
+                                      + first_weight)
+
+    partners = {}
+    for name in joint_map:
+        parent = parents.get(name)
+        best, behind = parent, votes.get((name, parent), 0.0)
+        for (owner, other), weight in sorted(votes.items()):
+            if owner == name and other != parent and weight > behind:
+                best, behind = other, weight
+        partners[name] = best
+    return partners
+
+
+def _classify_vertex(obj, mesh, vertex_index, joint_map, partners, override=None,
+                     extended=False):
+    """Return ``(group_index, weight, extra)``, or ``None`` if unbound.
+
+    The format binds a vertex to one joint, blended against the joint that
+    joint's group blends with. So of the joints the vertex carries weight for,
+    the one the other is the blend partner of owns it. Where that names none
+    or several, the joint carrying the most painted weight owns it: the retail
+    block's own weight is the share the game keeps for that joint, so it has
+    to belong to the vertex's strongest influence - otherwise a vertex painted
+    mostly to one joint is drawn mostly on a joint it does not follow.
+    ``weight`` is the owner's weight as it is set; only a weight of exactly 1
+    means no blend.
+
+    *extra* is what the two-bone block cannot hold: every painted influence
+    but the owner, as ``(1-based group index, weight)``, strongest first.
+    It is empty unless *extended* is set, and empty for every vertex the
+    retail block can describe on its own - the owner and its blend partner
+    alone, with the partner holding what the owner leaves. Anything else,
+    a third joint as much as a second that is no blend partner, would come
+    back different, so it is carried in the extended block.
+    """
+    bones = _painted(obj, mesh, vertex_index, joint_map, override)
     if not bones:
         return None
-    if len(bones) == 1:
-        name = next(iter(bones))
-    else:
-        owners = [n for n in bones if parents.get(n) in bones]
-        name = (owners[0] if len(owners) == 1
-                else max(bones, key=lambda n: joint_map[n]))
-    return joint_map[name] - 1, bones[name]
+    owners = [name for name in bones if partners.get(name) in bones]
+    name = (owners[0] if len(owners) == 1
+            else max(owners or bones, key=lambda n: bones[n]))
+    extra = []
+    if extended:
+        rest = {n: weight for n, weight in bones.items() if n != name}
+        partner = partners.get(name)
+        reproduced = (len(rest) == 1 and partner in rest
+                      and abs(rest[partner] - (1.0 - bones[name]))
+                      <= RETAIL_TOLERANCE)
+        if not reproduced:
+            extra = sorted(
+                ((joint_map[n], weight) for n, weight in rest.items()
+                 if weight > 0.0),
+                key=lambda pair: pair[1], reverse=True)
+    return joint_map[name] - 1, bones[name], extra
 
 
 def _sort_for_skinning(obj, mesh, buffer, joint_map, skin_mesh_matrix,
-                       bone_world_matrices, parents, override=None):
+                       bone_world_matrices, partners, override=None,
+                       extended=False):
     """Order the vertex buffer into the runs the skin block expects.
 
     Layout: for each bone group, its fully-weighted vertices then its blended
     ones; finally every vertex bound to nothing, which the engine treats as
     belonging to the mesh frame. Within a run vertices keep their order.
+
+    With *extended* set, a vertex whose painting the retail block cannot hold -
+    one painted to more than two joints, or to two that are no blend pair -
+    keeps the influences the retail block drops in
+    ``skin_lod.extra_influences``, in the order the buffer is finally written
+    in.
     """
     group_count = len(joint_map)
     unweighted = [[] for _ in range(group_count)]
     weighted = [[] for _ in range(group_count)]
     root = []
+    extras = {}
 
     for index, source_vertex in enumerate(buffer.source):
-        classified = _classify_vertex(obj, mesh, source_vertex, joint_map, parents,
-                                      override)
+        classified = _classify_vertex(obj, mesh, source_vertex, joint_map,
+                                      partners, override, extended)
         if classified is None:
             root.append(index)
             continue
-        group_index, weight = classified
-        if not (0 <= group_index < group_count):
-            root.append(index)
-        elif weight >= 1.0:
+        group_index, weight, extra = classified
+        if extra:
+            extras[index] = extra
+        if weight >= 1.0:
             unweighted[group_index].append(index)
         else:
             weighted[group_index].append((index, weight))
@@ -291,6 +380,10 @@ def _sort_for_skinning(obj, mesh, buffer, joint_map, skin_mesh_matrix,
     order.extend(root)
 
     skin_lod = SkinLOD(root_unweighted=len(root))
+    # In the order the buffer is about to be written in, which is what the
+    # extended block's rows are indexed by.
+    if extras:
+        skin_lod.extra_influences = [extras.get(old, []) for old in order]
     # The box of the vertices that follow the mesh frame itself - the ones the
     # joints do not move. 522 of the game's 526 skins store exactly that.
     skin_lod.bbox_min, skin_lod.bbox_max = _bounds(
@@ -298,7 +391,7 @@ def _sort_for_skinning(obj, mesh, buffer, joint_map, skin_mesh_matrix,
 
     ordered_bones = sorted(joint_map, key=lambda n: joint_map[n])
     for group_index, bone_name in enumerate(ordered_bones):
-        partner = parents.get(bone_name)
+        partner = partners.get(bone_name)
         blended = weighted[group_index]
         inverse_bind = _inverse_bind(bone_name, skin_mesh_matrix,
                                      bone_world_matrices)
@@ -326,7 +419,9 @@ def joint_parents(armature, joint_map):
     """For every joint the skin numbers, the joint its blends go to.
 
     That is the nearest joint above it that the skin numbers too, or ``None``
-    for the mesh frame.
+    for the mesh frame. It is the skeleton's answer, and what a mesh weighted
+    parent and child exports; :func:`blend_partners` starts from it and keeps
+    it wherever the painting agrees, for the joints it does not.
     """
     parents = {}
     for bone_name in joint_map:

@@ -113,6 +113,13 @@ class SkinLOD:
     bbox_min: Vec3 = (0.0, 0.0, 0.0)
     bbox_max: Vec3 = (0.0, 0.0, 0.0)
     groups: List[BoneGroup] = field(default_factory=list)
+    #: Addon extension, never part of the retail skin block: per vertex, in the
+    #: same vertex order the groups' runs describe, the influences the two-bone
+    #: format cannot hold - ``(1-based group index, weight)``. The retail pair
+    #: still lives in ``groups``/``weights``, so the game loads the model; these
+    #: are carried in a block after the animated-object count instead (see
+    #: ``codec.extended``). Empty means the LOD has no such influences.
+    extra_influences: List[List[Tuple[int, float]]] = field(default_factory=list)
 
 
 @dataclass
